@@ -1,0 +1,5 @@
+Package {
+    name: "blood_arabic"
+    src: "src"
+    caps: []
+}

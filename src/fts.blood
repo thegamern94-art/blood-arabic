@@ -1,0 +1,39 @@
+namespace blood_arabic
+
+/// Build a safe FTS5 MATCH query from raw Arabic/French user input.
+/// Normalizes Arabic text, strips FTS5 operator punctuation, and wraps each
+/// token in double quotes with optional prefix `*` (e.g. `"قانون"* "عمل"*`).
+pub fn fts5_query(raw: str, prefix: bool) -> str {
+    let norm: str = normalize_arabic(raw)
+    let out: Vec<u8> = []
+    let tok: Vec<u8> = []
+    let tok_count: u64 = 0
+
+    for cp in std.text.chars(norm) {
+        let is_sep: bool = cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+            || cp == 0x22u32 || cp == 0x27u32 || cp == 0x28u32 || cp == 0x29u32
+            || cp == 0x2Au32 || cp == 0x3Au32 || cp == 0x3Bu32 || cp == 0x2Cu32
+            || cp == 0x060Cu32 || cp == 0x061Bu32 || cp == 0x061Fu32 || cp == 0x3Fu32
+        if is_sep {
+            if tok.len() > 0 {
+                if tok_count > 0 { out.push(0x20u8) }
+                out.push(0x22u8)
+                for b in tok { out.push(b) }
+                out.push(0x22u8)
+                if prefix { out.push(0x2Au8) }
+                tok = []
+                tok_count += 1
+            }
+        } else {
+            push_utf8(mut tok, cp)
+        }
+    }
+    if tok.len() > 0 {
+        if tok_count > 0 { out.push(0x20u8) }
+        out.push(0x22u8)
+        for b in tok { out.push(b) }
+        out.push(0x22u8)
+        if prefix { out.push(0x2Au8) }
+    }
+    out.to_str() ?? ""
+}

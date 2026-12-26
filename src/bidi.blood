@@ -1,0 +1,135 @@
+namespace blood_arabic
+
+@derive(Copy, Eq, Show)
+pub enum Dir {
+    Ltr,
+    Rtl,
+}
+
+/// True if `cp` is a strong RTL letter (Hebrew, Arabic letters, Syriac/Thaana, Presentation Forms).
+/// Excludes Arabic-Indic digits (U+0660..U+0669) and marks.
+pub fn is_strong_rtl(cp: u32) -> bool {
+    (cp >= 0x0590u32 && cp <= 0x05FFu32)
+        || (cp >= 0x0620u32 && cp <= 0x064Au32)
+        || (cp >= 0x066Eu32 && cp <= 0x06DFu32)
+        || (cp >= 0x0700u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB50u32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+}
+
+/// True if `cp` is a strong LTR letter (ASCII Latin, Latin Extended, Greek, Cyrillic).
+pub fn is_strong_ltr(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+        || (cp >= 0x00C0u32 && cp <= 0x024Fu32)
+        || (cp >= 0x0370u32 && cp <= 0x052Fu32)
+}
+
+/// Detect paragraph base direction per UAX #9 rules P2/P3 (first strong directional scalar).
+/// Defaults to `Dir.Ltr` when no strong character is present.
+pub fn detect_dir(text: str) -> Dir {
+    for cp in std.text.chars(text) {
+        if is_strong_ltr(cp) { return Dir.Ltr }
+        if is_strong_rtl(cp) { return Dir.Rtl }
+    }
+    Dir.Ltr
+}
+
+/// True if `cp` is a Unicode BiDi formatting control (ALM, LRM, RLM, LRE..RLO, LRI..PDI).
+pub fn is_bidi_control(cp: u32) -> bool {
+    cp == 0x061Cu32
+        || cp == 0x200Eu32
+        || cp == 0x200Fu32
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+}
+
+/// Mirror common paired punctuation/brackets for RTL display (UAX #9 Rule L4 subset).
+pub fn mirror_bracket(cp: u32) -> u32 {
+    match cp {
+        0x0028u32 => 0x0029u32, // ( -> )
+        0x0029u32 => 0x0028u32, // ) -> (
+        0x003Cu32 => 0x003Eu32, // < -> >
+        0x003Eu32 => 0x003Cu32, // > -> <
+        0x005Bu32 => 0x005Du32, // [ -> ]
+        0x005Du32 => 0x005Bu32, // ] -> [
+        0x007Bu32 => 0x007Du32, // { -> }
+        0x007Du32 => 0x007Bu32, // } -> {
+        0x00ABu32 => 0x00BBu32, // « -> »
+        0x00BBu32 => 0x00ABu32, // » -> «
+        _ => cp,
+    }
+}
+
+/// Split logical UTF-8 text into wrapped lines BEFORE visual BiDi reordering.
+/// Prevents the classic RTL bug where lines wrap bottom-to-top after reordering.
+pub fn wrap_lines_logical(text: str, max_chars: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if max_chars == 0 {
+        lines.push(text.clone())
+        return lines
+    }
+    let cur: Vec<u8> = []
+    let cur_len: u64 = 0
+    let word: Vec<u8> = []
+    let word_len: u64 = 0
+    for cp in std.text.chars(text) {
+        if cp == 0x0Au32 {
+            // flush word into cur, then emit line
+            if word.len() > 0 {
+                if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+                    lines.push(cur.to_str() ?? "")
+                    cur = []
+                    cur_len = 0
+                } else if cur_len > 0 {
+                    cur.push(0x20u8)
+                    cur_len += 1
+                }
+                for b in word { cur.push(b) }
+                cur_len += word_len
+                word = []
+                word_len = 0
+            }
+            lines.push(cur.to_str() ?? "")
+            cur = []
+            cur_len = 0
+            continue
+        }
+        if cp == 0x0Du32 { continue }
+        if cp == 0x20u32 {
+            if word.len() > 0 {
+                if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+                    lines.push(cur.to_str() ?? "")
+                    cur = []
+                    cur_len = 0
+                } else if cur_len > 0 {
+                    cur.push(0x20u8)
+                    cur_len += 1
+                }
+                for b in word { cur.push(b) }
+                cur_len += word_len
+                word = []
+                word_len = 0
+            }
+            continue
+        }
+        push_utf8(mut word, cp)
+        word_len += 1
+    }
+    if word.len() > 0 {
+        if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+            lines.push(cur.to_str() ?? "")
+            cur = []
+            cur_len = 0
+        } else if cur_len > 0 {
+            cur.push(0x20u8)
+            cur_len += 1
+        }
+        for b in word { cur.push(b) }
+        cur_len += word_len
+    }
+    if cur_len > 0 || lines.len() == 0 {
+        lines.push(cur.to_str() ?? "")
+    }
+    lines
+}

@@ -1,0 +1,43 @@
+namespace blood_arabic
+
+test "normalize_arabic handles hamza, tashkeel, tatweel, and digits" {
+    assert normalize_arabic("الإجراءات المدنية والإدارية") == "الاجراءات المدنيه والاداريه"
+    assert normalize_arabic("قَانُونُ الْعَمَلِ") == "قانون العمل"
+    assert normalize_arabic("المـــادة ١٢") == "الماده 12"
+    assert normalize_digits("٠١٢٣٤٥٦٧٨٩") == "0123456789"
+}
+
+test "normalize_arabic handles real Algerian OCR Urdu heh and Presentation Forms-B" {
+    // Real ALL corpus OCR quirk: U+06BE instead of U+0647
+    assert normalize_arabic("شھرين") == "شهرين"
+    assert normalize_arabic("ھاتين") == "هاتين"
+    assert normalize_arabic("فيھا") == "فيها"
+    // Presentation Forms-B (U+FEDF = ل, U+FE8E = ا, U+FE94 = ة)
+    assert normalize_arabic("\u{FEDF}\u{FE8E}") == "لا"
+    assert normalize_arabic("\u{FE94}") == "ه"
+}
+
+test "detect_dir follows UAX #9 P2/P3" {
+    assert detect_dir("المادة 79") == Dir.Rtl
+    assert detect_dir("79 المادة") == Dir.Rtl
+    assert detect_dir("Article 12 (المادة 12)") == Dir.Ltr
+    assert detect_dir("12345") == Dir.Ltr
+}
+
+test "mirror_bracket mirrors common paired delimiters" {
+    assert mirror_bracket(0x28u32) == 0x29u32
+    assert mirror_bracket(0x29u32) == 0x28u32
+    assert mirror_bracket(0xABu32) == 0xBBu32
+    assert mirror_bracket(0xBBu32) == 0xABu32
+}
+
+test "wrap_lines_logical preserves top-to-bottom word order" {
+    let lines = wrap_lines_logical("المادة 79 من القانون رقم 01-14", 15)
+    assert lines.len() >= 2
+    assert lines[0] == "المادة 79 من"
+}
+
+test "fts5_query normalizes and quotes Arabic search terms safely" {
+    assert fts5_query("القَانُونُ، (08-09)؟", true) == "\"القانون\"* \"08-09\"*"
+    assert fts5_query("شھرين", false) == "\"شهرين\""
+}

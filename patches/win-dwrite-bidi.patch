@@ -1,0 +1,411 @@
+﻿diff --git a/pkg/ui/win/dwrite_c.h b/pkg/ui/win/dwrite_c.h
+index f870538..3528836 100644
+--- a/pkg/ui/win/dwrite_c.h
++++ b/pkg/ui/win/dwrite_c.h
+@@ -330,7 +330,7 @@ struct IDWriteTextAnalysisSink { const IDWriteTextAnalysisSinkVtbl *lpVtbl; };
+ typedef struct IDWriteTextAnalyzerVtbl {
+     DW_IUNKNOWN_VTBL(IDWriteTextAnalyzer);
+     HRESULT (STDMETHODCALLTYPE *AnalyzeScript)(IDWriteTextAnalyzer *This, IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink); // 3
+-    void   *AnalyzeBidi_reserved;                                                                      // 4
++    HRESULT (STDMETHODCALLTYPE *AnalyzeBidi)(IDWriteTextAnalyzer *This, IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink);   // 4
+     void   *AnalyzeNumberSubstitution_reserved;                                                        // 5
+     void   *AnalyzeLineBreakpoints_reserved;                                                           // 6
+     HRESULT (STDMETHODCALLTYPE *GetGlyphs)(
+diff --git a/pkg/ui/win/text_win.c b/pkg/ui/win/text_win.c
+index e278835..9a5bbd6 100644
+--- a/pkg/ui/win/text_win.c
++++ b/pkg/ui/win/text_win.c
+@@ -259,6 +259,7 @@ typedef struct CTextSource {
+     const WCHAR              *text;
+     uint32_t                  len;
+     const WCHAR              *locale;
++    DWRITE_READING_DIRECTION  dir;
+ } CTextSource;
+ 
+ static HRESULT STDMETHODCALLTYPE src_qi(IDWriteTextAnalysisSource *This, REFIID riid, void **ppv) {
+@@ -290,8 +291,8 @@ static HRESULT STDMETHODCALLTYPE src_text_before(IDWriteTextAnalysisSource *This
+ }
+ 
+ static DWRITE_READING_DIRECTION STDMETHODCALLTYPE src_dir(IDWriteTextAnalysisSource *This) {
+-    (void)This;
+-    return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
++    CTextSource *s = (CTextSource *)This;
++    return s->dir;
+ }
+ 
+ static HRESULT STDMETHODCALLTYPE src_locale(IDWriteTextAnalysisSource *This, UINT32 pos, UINT32 *len, const WCHAR **locale) {
+@@ -324,6 +325,9 @@ typedef struct CTextSink {
+     ScriptRun               runs[SCRIPT_CAP];
+     uint32_t                count;
+     bool                    overflow;
++    uint8_t                *bidi_levels;
++    uint32_t                bidi_cap;
++    bool                    bidi_has_rtl;
+ } CTextSink;
+ 
+ static HRESULT STDMETHODCALLTYPE sink_qi(IDWriteTextAnalysisSink *This, REFIID riid, void **ppv) {
+@@ -349,7 +353,17 @@ static HRESULT STDMETHODCALLTYPE sink_set_script(IDWriteTextAnalysisSink *This,
+     return S_OK;
+ }
+ static HRESULT STDMETHODCALLTYPE sink_set_lb(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, const void *b) { (void)This; (void)p; (void)l; (void)b; return S_OK; }
+-static HRESULT STDMETHODCALLTYPE sink_set_bidi(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, UINT8 e, UINT8 r) { (void)This; (void)p; (void)l; (void)e; (void)r; return S_OK; }
++static HRESULT STDMETHODCALLTYPE sink_set_bidi(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, UINT8 e, UINT8 r) {
++    (void)e;
++    CTextSink *sk = (CTextSink *)This;
++    if (!sk->bidi_levels || p >= sk->bidi_cap) return S_OK;
++    UINT32 end = (l > sk->bidi_cap - p) ? sk->bidi_cap : (p + l);
++    if ((r & 1u) != 0u) sk->bidi_has_rtl = true;
++    for (UINT32 i = p; i < end; i++) {
++        sk->bidi_levels[i] = r;
++    }
++    return S_OK;
++}
+ static HRESULT STDMETHODCALLTYPE sink_set_num(IDWriteTextAnalysisSink *This, UINT32 p, UINT32 l, void *s) { (void)This; (void)p; (void)l; (void)s; return S_OK; }
+ 
+ static const IDWriteTextAnalysisSinkVtbl g_sink_vtbl = {
+@@ -961,6 +975,34 @@ static uint32_t quantize_em_q4(float em_px) {
+     return (uint32_t)q4;
+ }
+ 
++static DWRITE_READING_DIRECTION detect_paragraph_dir(const WCHAR *wstr, uint32_t wlen) {
++    for (uint32_t i = 0u; i < wlen; i++) {
++        uint32_t c = (uint32_t)wstr[i];
++        // Strong LTR: ASCII letters, Latin-1/Extended, Greek, Cyrillic
++        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
++            || (c >= 0x00C0u && c <= 0x024Fu)
++            || (c >= 0x0370u && c <= 0x052Fu)) {
++            return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
++        }
++        // Strong RTL: Hebrew, Arabic letters (excluding Arabic-Indic digits & tatweel/marks), Syriac/Thaana, Presentation Forms
++        if ((c >= 0x0590u && c <= 0x05FFu)
++            || (c >= 0x0620u && c <= 0x064Au)
++            || (c >= 0x066Eu && c <= 0x06DFu)
++            || (c >= 0x0700u && c <= 0x08FFu)
++            || (c >= 0xFB50u && c <= 0xFDFFu)
++            || (c >= 0xFE70u && c <= 0xFEFFu)) {
++            return DWRITE_READING_DIRECTION_RIGHT_TO_LEFT;
++        }
++    }
++    return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
++}
++
++typedef struct VisualRunSpan {
++    uint32_t start;
++    uint32_t count;
++    uint8_t  level;
++} VisualRunSpan;
++
+ static uint32_t shape_utf16(
+     UiText *t, const FaceSlot *slot, const WCHAR *wstr, uint32_t wlen,
+     float base_em_px, bool intern_faces, float *out_width_px, bool *out_all_interned
+@@ -969,10 +1011,34 @@ static uint32_t shape_utf16(
+     if (out_all_interned) *out_all_interned = true;
+     if (!t || !slot || !slot->face || !wstr || wlen == 0u) return 0u;
+ 
+-    CTextSource src = { .iface = { &g_src_vtbl }, .text = wstr, .len = wlen, .locale = L"" };
++    DWRITE_READING_DIRECTION base_dir = detect_paragraph_dir(wstr, wlen);
++    CTextSource src = { .iface = { &g_src_vtbl }, .text = wstr, .len = wlen, .locale = L"", .dir = base_dir };
+     IDWriteFontCollection *base_col = slot->collection ? slot->collection : t->sys_col;
+     const WCHAR *base_family = slot->family[0] ? slot->family : NULL;
+ 
++    // Run DirectWrite UAX #9 BiDi analysis over the full paragraph before font/script splitting.
++    uint8_t bidi_stack[1024];
++    uint8_t *bidi_levels = (wlen <= sizeof(bidi_stack)) ? bidi_stack : (uint8_t *)calloc(wlen, 1u);
++    uint8_t default_lvl = (base_dir == DWRITE_READING_DIRECTION_RIGHT_TO_LEFT) ? 1u : 0u;
++    bool bidi_has_rtl = (default_lvl != 0u);
++    if (bidi_levels) {
++        memset(bidi_levels, default_lvl, wlen);
++        CTextSink bsink;
++        memset(&bsink, 0, sizeof(bsink));
++        bsink.iface.lpVtbl = &g_sink_vtbl;
++        bsink.bidi_levels = bidi_levels;
++        bsink.bidi_cap = wlen;
++        bsink.bidi_has_rtl = bidi_has_rtl;
++        if (SUCCEEDED(t->analyzer->lpVtbl->AnalyzeBidi(t->analyzer, &src.iface, 0u, wlen, &bsink.iface))) {
++            bidi_has_rtl = bsink.bidi_has_rtl;
++        }
++    }
++
++    VisualRunSpan vspans[SCRIPT_CAP * 4u];
++    uint32_t vspan_n = 0u;
++    uint32_t max_lvl = 0u;
++    uint32_t min_odd_lvl = 255u;
++
+     uint32_t out_n = 0u;
+     float total_w = 0.0f;
+     bool all_interned = true;
+@@ -1052,57 +1118,94 @@ static uint32_t shape_utf16(
+             }
+ 
+             for (uint32_t si = 0u; si < sink.count && out_n < SHAPE_CAP; si++) {
+-                uint32_t rstart = sink.runs[si].start;
+-                uint32_t rlen = sink.runs[si].len;
+-                if (rlen == 0u || rstart >= wlen) continue;
+-                if (rstart + rlen > wlen) rlen = wlen - rstart;
+-
+-                uint32_t max_g = (rlen * 3u) / 2u + 16u;
+-                if (max_g > SHAPE_CAP) max_g = SHAPE_CAP;
+-
+-                if (ensure_shape_scratch(t, rlen, max_g)) {
+-                    UINT32 actual = 0u;
+-                    HRESULT hrg = t->analyzer->lpVtbl->GetGlyphs(
+-                        t->analyzer, wstr + rstart, rlen, run_face, FALSE, FALSE,
+-                        &sink.runs[si].sa, L"", NULL, NULL, NULL, 0u,
+-                        max_g, t->sh_cmap, t->sh_tprops, t->sh_gids, t->sh_gprops, &actual
+-                    );
+-                    if (SUCCEEDED(hrg) && actual > 0u) {
+-                        HRESULT hrp = t->analyzer->lpVtbl->GetGlyphPlacements(
+-                            t->analyzer, wstr + rstart, t->sh_cmap, t->sh_tprops, rlen,
+-                            t->sh_gids, t->sh_gprops, actual, run_face, run_em_quant,
+-                            FALSE, FALSE, &sink.runs[si].sa, L"", NULL, NULL, 0u,
+-                            t->sh_advs, t->sh_offs
++                uint32_t sr_start = sink.runs[si].start;
++                uint32_t sr_len = sink.runs[si].len;
++                if (sr_len == 0u || sr_start >= wlen) continue;
++                if (sr_start + sr_len > wlen) sr_len = wlen - sr_start;
++                uint32_t sr_end = sr_start + sr_len;
++
++                // Sub-split by uniform BiDi level when paragraph contains RTL runs.
++                uint32_t rstart = sr_start;
++                while (rstart < sr_end && out_n < SHAPE_CAP) {
++                    uint8_t lvl = bidi_levels ? bidi_levels[rstart] : 0u;
++                    uint32_t rend = sr_end;
++                    if (bidi_has_rtl && bidi_levels) {
++                        rend = rstart + 1u;
++                        while (rend < sr_end && bidi_levels[rend] == lvl) rend++;
++                    }
++                    uint32_t rlen = rend - rstart;
++                    BOOL is_rtl = (lvl & 1u) != 0u;
++
++                    uint32_t max_g = (rlen * 3u) / 2u + 16u;
++                    if (max_g > SHAPE_CAP) max_g = SHAPE_CAP;
++
++                    if (ensure_shape_scratch(t, rlen, max_g)) {
++                        UINT32 actual = 0u;
++                        HRESULT hrg = t->analyzer->lpVtbl->GetGlyphs(
++                            t->analyzer, wstr + rstart, rlen, run_face, FALSE, is_rtl,
++                            &sink.runs[si].sa, L"", NULL, NULL, NULL, 0u,
++                            max_g, t->sh_cmap, t->sh_tprops, t->sh_gids, t->sh_gprops, &actual
+                         );
+-                        if (SUCCEEDED(hrp)) {
+-                            uint32_t ng = actual;
+-                            if (ng > SHAPE_CAP - out_n) ng = SHAPE_CAP - out_n;
+-                            uint32_t glyph_cl[SHAPE_CAP];
+-                            memset(glyph_cl, 0xFF, (size_t)ng * sizeof(glyph_cl[0]));
+-                            for (uint32_t ci = 0u; ci < rlen; ci++) {
+-                                uint32_t gi = t->sh_cmap[ci];
+-                                if (gi < ng && glyph_cl[gi] == UINT32_MAX) {
+-                                    glyph_cl[gi] = rstart + ci;
++                        if (SUCCEEDED(hrg) && actual > 0u) {
++                            HRESULT hrp = t->analyzer->lpVtbl->GetGlyphPlacements(
++                                t->analyzer, wstr + rstart, t->sh_cmap, t->sh_tprops, rlen,
++                                t->sh_gids, t->sh_gprops, actual, run_face, run_em_quant,
++                                FALSE, is_rtl, &sink.runs[si].sa, L"", NULL, NULL, 0u,
++                                t->sh_advs, t->sh_offs
++                            );
++                            if (SUCCEEDED(hrp)) {
++                                uint32_t ng = actual;
++                                if (ng > SHAPE_CAP - out_n) ng = SHAPE_CAP - out_n;
++                                uint32_t glyph_cl[SHAPE_CAP];
++                                memset(glyph_cl, 0xFF, (size_t)ng * sizeof(glyph_cl[0]));
++                                for (uint32_t ci = 0u; ci < rlen; ci++) {
++                                    uint32_t gi = t->sh_cmap[ci];
++                                    if (gi < ng && glyph_cl[gi] == UINT32_MAX) {
++                                        glyph_cl[gi] = rstart + ci;
++                                    }
++                                }
++                                uint32_t span_start = out_n;
++                                for (uint32_t gi = 0u; gi < ng; gi++) {
++                                    uint32_t cl = glyph_cl[gi] != UINT32_MAX ? glyph_cl[gi] : rstart;
++                                    uint32_t cl_tagged = (cl & ~UI_CLUSTER_SPACE)
++                                        | (wstr[cl] == L' ' ? UI_CLUSTER_SPACE : 0u);
++                                    t->shaped[out_n++] = (ShapedGlyph){
++                                        .face = run_face,
++                                        .face_id = run_face_id,
++                                        .gid = t->sh_gids[gi],
++                                        .em_q4 = run_em_q4,
++                                        .u16_cluster = cl_tagged,
++                                        .adv = t->sh_advs[gi],
++                                        .dx = t->sh_offs[gi].advanceOffset,
++                                        .dy = t->sh_offs[gi].ascenderOffset,
++                                    };
++                                    total_w += t->sh_advs[gi];
++                                }
++                                // DirectWrite GetGlyphs(is_rtl=TRUE) emits glyphs in logical RTL order;
++                                // Blood's D3D12 glyph emitter advances left-to-right, so flip odd-level spans.
++                                if (is_rtl && (out_n - span_start) > 1u) {
++                                    uint32_t lo = span_start;
++                                    uint32_t hi = out_n - 1u;
++                                    while (lo < hi) {
++                                        ShapedGlyph tmp = t->shaped[lo];
++                                        t->shaped[lo] = t->shaped[hi];
++                                        t->shaped[hi] = tmp;
++                                        lo++;
++                                        hi--;
++                                    }
++                                    for (uint32_t k = span_start; k < out_n; k++) {
++                                        t->shaped[k].dx = -t->shaped[k].dx;
++                                    }
++                                }
++                                if (bidi_has_rtl && vspan_n < (SCRIPT_CAP * 4u)) {
++                                    vspans[vspan_n++] = (VisualRunSpan){ .start = span_start, .count = out_n - span_start, .level = lvl };
++                                    if (lvl > max_lvl) max_lvl = lvl;
++                                    if ((lvl & 1u) != 0u && lvl < min_odd_lvl) min_odd_lvl = lvl;
+                                 }
+-                            }
+-                            for (uint32_t gi = 0u; gi < ng; gi++) {
+-                                uint32_t cl = glyph_cl[gi] != UINT32_MAX ? glyph_cl[gi] : rstart;
+-                                uint32_t cl_tagged = (cl & ~UI_CLUSTER_SPACE)
+-                                    | (wstr[cl] == L' ' ? UI_CLUSTER_SPACE : 0u);
+-                                t->shaped[out_n++] = (ShapedGlyph){
+-                                    .face = run_face,
+-                                    .face_id = run_face_id,
+-                                    .gid = t->sh_gids[gi],
+-                                    .em_q4 = run_em_q4,
+-                                    .u16_cluster = cl_tagged,
+-                                    .adv = t->sh_advs[gi],
+-                                    .dx = t->sh_offs[gi].advanceOffset,
+-                                    .dy = t->sh_offs[gi].ascenderOffset,
+-                                };
+-                                total_w += t->sh_advs[gi];
+                             }
+                         }
+                     }
++                    rstart = rend;
+                 }
+             }
+             seg_pos = covered;
+@@ -1115,6 +1218,41 @@ static uint32_t shape_utf16(
+         pos += mapped_len;
+     }
+ 
++    // UAX #9 Rule L2: reorder shaped spans into visual left-to-right order.
++    if (bidi_has_rtl && vspan_n > 1u && min_odd_lvl <= max_lvl) {
++        for (uint32_t lvl = max_lvl; lvl >= min_odd_lvl; lvl--) {
++            uint32_t i = 0u;
++            while (i < vspan_n) {
++                while (i < vspan_n && vspans[i].level < lvl) i++;
++                uint32_t s = i;
++                while (i < vspan_n && vspans[i].level >= lvl) i++;
++                uint32_t e = i;
++                while (s + 1u < e) {
++                    VisualRunSpan tmp = vspans[s];
++                    vspans[s] = vspans[e - 1u];
++                    vspans[e - 1u] = tmp;
++                    s++;
++                    e--;
++                }
++            }
++            if (lvl == 0u) break;
++        }
++        ShapedGlyph *reord = (ShapedGlyph *)malloc((size_t)out_n * sizeof(ShapedGlyph));
++        if (reord) {
++            uint32_t dst = 0u;
++            for (uint32_t i = 0u; i < vspan_n; i++) {
++                memcpy(reord + dst, t->shaped + vspans[i].start, (size_t)vspans[i].count * sizeof(ShapedGlyph));
++                dst += vspans[i].count;
++            }
++            if (dst == out_n) {
++                memcpy(t->shaped, reord, (size_t)out_n * sizeof(ShapedGlyph));
++            }
++            free(reord);
++        }
++    }
++
++    if (bidi_levels && bidi_levels != bidi_stack) free(bidi_levels);
++
+     *out_width_px = total_w;
+     if (out_all_interned) *out_all_interned = all_interned;
+     return out_n;
+@@ -1254,6 +1392,38 @@ static void face_metrics_px(const DWRITE_FONT_METRICS *fm, float em_px, float *a
+     *line_px = fmaxf(*ascent_px + *descent_px + (gap > 0.0f ? gap : 0.0f), *ascent_px + *descent_px);
+ }
+ 
++static bool utf8_is_rtl_base(const uint8_t *s, uint32_t len) {
++    uint32_t i = 0u;
++    while (i < len) {
++        uint32_t cp = 0u;
++        uint8_t b0 = s[i++];
++        if (b0 < 0x80u) {
++            cp = b0;
++        } else if ((b0 & 0xE0u) == 0xC0u && i < len) {
++            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[i++] & 0x3Fu);
++        } else if ((b0 & 0xF0u) == 0xE0u && i + 1u < len) {
++            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(s[i] & 0x3Fu) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
++            i += 2u;
++        } else if ((b0 & 0xF8u) == 0xF0u && i + 2u < len) {
++            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(s[i] & 0x3Fu) << 12)
++               | ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) | (uint32_t)(s[i + 2u] & 0x3Fu);
++            i += 3u;
++        } else {
++            continue;
++        }
++        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')
++            || (cp >= 0x00C0u && cp <= 0x024Fu) || (cp >= 0x0370u && cp <= 0x052Fu)) {
++            return false;
++        }
++        if ((cp >= 0x0590u && cp <= 0x05FFu) || (cp >= 0x0620u && cp <= 0x064Au)
++            || (cp >= 0x066Eu && cp <= 0x06DFu) || (cp >= 0x0700u && cp <= 0x08FFu)
++            || (cp >= 0xFB50u && cp <= 0xFDFFu) || (cp >= 0xFE70u && cp <= 0xFEFFu)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
+     const FaceSlot *slot = &t->slots[fslot];
+     float sc = t->scale;
+@@ -1261,7 +1431,9 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
+     float tw = 0.0f;
+     const ShapedGlyph *glyphs = NULL;
+     uint32_t n = shape_cached(t, fslot, utf8, utf8_len, em_px, &glyphs, &tw);
++    uint32_t start = 0u;
+     uint32_t keep = n;
++    bool rtl_base = utf8_is_rtl_base(utf8, utf8_len);
+     UINT16 ell_gid = 0u;
+     float ell_adv = 0.0f;
+     if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
+@@ -1275,8 +1447,18 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
+             }
+         }
+         float w = 0.0f;
+-        keep = 0u;
+-        while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
++        if (rtl_base) {
++            // RTL visual start is on the RIGHT: keep trailing visual glyphs, put ellipsis on the LEFT.
++            start = n;
++            while (start > 0u && w + glyphs[start - 1u].adv <= box_w - ell_adv) {
++                start--;
++                w += glyphs[start].adv;
++            }
++            keep = n - start;
++        } else {
++            keep = 0u;
++            while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
++        }
+         tw = w + ell_adv;
+     }
+     float ox = box_x;
+@@ -1291,11 +1473,16 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
+         float cap = (float)slot->metrics.capHeight * (em_px / du);
+         if (cap > 0.0f) base = tr->rect[1] * sc + (tr->rect[3] * sc + cap) * 0.5f;
+     }
+-    emit_range(t, em, glyphs, 0u, keep, ox, base);
+-    if (keep < n && ell_gid != 0u) {
+-        float pen = ox;
+-        for (uint32_t i = 0u; i < keep; i++) pen += glyphs[i].adv;
+-        emit_glyph(t, em, slot->face, slot->face_id, quantize_em_q4(em_px), ell_gid, pen, base, 0.0f);
++    if (rtl_base && keep < n && ell_gid != 0u) {
++        emit_glyph(t, em, slot->face, slot->face_id, quantize_em_q4(em_px), ell_gid, ox, base, 0.0f);
++        emit_range(t, em, glyphs, start, n, ox + ell_adv, base);
++    } else {
++        emit_range(t, em, glyphs, 0u, keep, ox, base);
++        if (keep < n && ell_gid != 0u) {
++            float pen = ox;
++            for (uint32_t i = 0u; i < keep; i++) pen += glyphs[i].adv;
++            emit_glyph(t, em, slot->face, slot->face_id, quantize_em_q4(em_px), ell_gid, pen, base, 0.0f);
++        }
+     }
+ }
+ 
