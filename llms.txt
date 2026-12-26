@@ -1,0 +1,25 @@
+# blood-arabic
+
+> Pure-Blood, zero-FFI (`caps: []`) Arabic & RTL utilities for the Blood programming language (https://blood-lang.org/), plus a tested Windows DirectWrite BiDi/RTL patch for `anomalyco/blood#2076`.
+
+## Install
+- CLI: `blood pkg add github:thegamern94-art/blood-arabic@v0.1.0`
+- Manifest (`package.blood`): `Dep { name: "blood_arabic", source: .Git { url: "https://github.com/thegamern94-art/blood-arabic.git", tag: "v0.1.0" }, caps: [] }`
+
+## Public API (`namespace blood_arabic`)
+- `normalize_arabic(input: str) -> str`: strips tashkeel/harakat (`U+064B..U+065F`, `U+0670`), tatweel (`U+0640`), BOM, BiDi controls; folds Arabic Presentation Forms-B (`U+FE80..U+FEF4`) and Lam-Alef ligatures (`U+FEF5..U+FEFC`); folds `آ أ إ ٱ -> ا`, `ى ی -> ي`, `ة ھ -> ه`, `ک -> ك`; converts Arabic-Indic (`٠-٩`) and Extended Arabic-Indic (`۰-۹`) digits to ASCII `0-9`.
+- `normalize_digits(input: str) -> str`: converts Arabic-Indic & Extended Arabic-Indic digits to ASCII `0-9`.
+- `fold_presentation_form_b(cp: u32) -> u32`: folds single Presentation Form-B scalars to standard Arabic.
+- `push_utf8(mut out: Vec<u8>, cp: u32)`: appends UTF-8 bytes for a Unicode scalar.
+- `Dir`: enum `{ Ltr, Rtl }` (`@derive(Copy, Eq, Show)`).
+- `detect_dir(text: str) -> Dir`: UAX #9 P2/P3 first-strong base direction.
+- `is_strong_rtl(cp: u32) -> bool`, `is_strong_ltr(cp: u32) -> bool`, `is_bidi_control(cp: u32) -> bool`.
+- `mirror_bracket(cp: u32) -> u32`: mirrors `()`, `<>`, `[]`, `{}`, `«»`.
+- `wrap_lines_logical(text: str, max_chars: u64) -> Vec<str>`: wraps logical text *before* BiDi reordering.
+- `fts5_query(raw: str, prefix: bool) -> str`: normalizes Arabic input, strips FTS5 operators, quotes tokens for `bsqlite` + `fts5/`.
+
+## Windows DirectWrite Arabic/RTL Patch
+- Path: `patches/win-dwrite-bidi.patch` (applies to `anomalyco/blood` `v0.0.23`: `pkg/ui/win/dwrite_c.h` and `pkg/ui/win/text_win.c`).
+- Fixes `anomalyco/blood#2076` (enables `AnalyzeBidi`, `sink_set_bidi`, per-run `is_rtl`, odd-level glyph flip, UAX #9 L2 visual reordering, RTL-aware `emit_line` ellipsis).
+- Repo: https://github.com/thegamern94-art/blood-arabic
+- License: MIT (Idriss Zaghez, @thegamern94-art)
