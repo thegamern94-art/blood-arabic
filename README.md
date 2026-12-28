@@ -2,6 +2,8 @@
 
 # blood-arabic
 
+[![BloodPkg](https://bloodpkg.org/badge/thegamern94-art/blood-arabic.svg)](https://bloodpkg.org/pkg/thegamern94-art/blood-arabic/)
+
 **Pure-Blood, zero-FFI Arabic & RTL utilities for the [Blood](https://blood-lang.org/) programming language**  
 plus a tested Windows DirectWrite BiDi/RTL patch for [`anomalyco/blood#2076`](https://github.com/anomalyco/blood/issues/2076)
 
